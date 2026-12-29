@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Absen Wajah</title>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<style>
+:root{--bg:#e9eef0;--card:#fff;--ink:#14272e;--line:#c5d1d5;--go:#0b6e63;--warn:#f2b705}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:16px}
+h1{margin:0 0 8px;font-size:1.5rem}
+video{width:100%;aspect-ratio:3/4;object-fit:cover;background:#000;border-radius:16px;transform:scaleX(-1)}
+#status{background:var(--ink);color:#fff;padding:14px;border-radius:10px;font-size:1.15rem;text-align:center;min-height:56px}
+#status.ok{background:var(--go)}#status.warn{background:var(--warn);color:var(--ink)}
+.row{display:flex;gap:8px;margin:10px 0}
+button,input{font:inherit;padding:14px;border-radius:10px;border:1px solid var(--line);width:100%;background:var(--card);color:var(--ink)}
+button{cursor:pointer;font-weight:600}button.main{background:var(--go);color:#fff;border:0}
+details{margin-top:20px;background:var(--card);border-radius:10px;padding:12px}
+li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:6px 0}
+ul{list-style:none;padding:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Absen wajah</h1>
+<video id="video" autoplay muted playsinline></video>
+<p id="status">Memuat pengenal wajah…</p>
+<div class="row">
+  <button id="masuk" class="main" disabled>Absen masuk</button>
+  <button id="pulang" class="main" disabled>Absen pulang</button>
+</div>
+<ul id="log"></ul>
+
+<details>
+  <summary>Menu HR</summary>
+  <p><input id="nama" placeholder="Nama karyawan"></p>
+  <label><input id="setuju" type="checkbox" style="width:auto"> Karyawan setuju data wajahnya disimpan</label>
+  <div class="row"><button id="daftar" disabled>Daftarkan wajah</button><button id="unduh">Unduh data absen (CSV)</button></div>
+  <ul id="orang"></ul>
+</details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const MODEL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model";
+const load = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } };
+const save = (k,v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { say("Gagal menyimpan. Cek memori perangkat.","warn"); return false; } };
+let people = load("orang"), logs = load("absen"), busy = false;
+const say = (t,c="") => { $("status").textContent = t; $("status").className = c; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const opts = () => new faceapi.TinyFaceDetectorOptions({inputSize:320, scoreThreshold:0.5});
+const scan = () => faceapi.detectSingleFace($("video"), opts()).withFaceLandmarks().withFaceDescriptor();
+
+// Rasio bukaan mata, dipakai untuk mendeteksi kedipan
+const d = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const eye = p => (d(p[1],p[5]) + d(p[2],p[4])) / (2*d(p[0],p[3]));
+const openness = f => (eye(f.landmarks.getLeftEye()) + eye(f.landmarks.getRightEye())) / 2;
+
+function match(desc){
+  let best = null, score = 0.5; // makin kecil makin ketat
+  for (const p of people) for (const s of p.faces) {
+    const dist = faceapi.euclideanDistance(desc, s);
+    if (dist < score) { score = dist; best = p; }
+  }
+  return best;
+}
+
+async function absen(jenis){
+  if (busy) return;
+  if (!people.length) return say("Belum ada wajah terdaftar. Buka Menu HR.","warn");
+  busy = true;
+  say("Tatap kamera, lalu kedipkan mata");
+  let who = null, hits = 0, max = 0, closed = false, blinked = false;
+  const end = Date.now() + 12000;
+  while (Date.now() < end) {
+    const f = await scan();
+    if (f) {
+      const p = match(f.descriptor);
+      if (p && p === who) hits++; else { who = p; hits = p ? 1 : 0; max = 0; closed = blinked = false; }
+      const o = openness(f); max = Math.max(max, o);
+      if (o < max*0.75) closed = true;
+      else if (closed && o > max*0.85) blinked = true;
+      if (who && hits >= 3 && blinked) break;
+    }
+    await sleep(30);
+  }
+  busy = false;
+  if (!who || hits < 3) return say("Wajah tidak dikenali. Coba lagi atau lapor HR.","warn");
+  if (!blinked) return say("Kedipan tidak terbaca. Coba lagi.","warn");
+  const now = new Date(), tgl = now.toLocaleDateString("sv");
+  if (logs.some(l => l.id===who.id && l.tgl===tgl && l.jenis===jenis))
+    return say(`${who.nama} sudah absen ${jenis} hari ini`,"warn");
+  const jam = now.toLocaleTimeString("en-GB");
+  logs.push({id:who.id, nama:who.nama, tgl, jam, jenis});
+  if (save("absen", logs)) say(`${who.nama}, absen ${jenis} ${jam}`,"ok");
+  render();
+}
+
+async function daftar(){
+  const nama = $("nama").value.trim();
+  if (!nama || !$("setuju").checked) return say("Isi nama dan centang persetujuan.","warn");
+  if (busy) return;
+  busy = true;
+  const faces = [];
+  const end = Date.now() + 20000;
+  while (faces.length < 5 && Date.now() < end) {
+    say(`Merekam wajah ${faces.length+1}/5, gerakkan kepala sedikit`);
+    const f = await scan();
+    if (f) faces.push(Array.from(f.descriptor));
+    await sleep(500);
+  }
+  busy = false;
+  if (faces.length < 5) return say("Wajah kurang jelas. Cari tempat lebih terang.","warn");
+  people.push({id:Date.now(), nama, faces});
+  if (save("orang", people)) say(`${nama} terdaftar`,"ok");
+  $("nama").value = ""; $("setuju").checked = false;
+  render();
+}
+
+function item(list, text, btn){
+  const li = document.createElement("li"); li.textContent = text;
+  if (btn) li.append(btn);
+  $(list).append(li);
+}
+function render(){
+  $("log").textContent = ""; $("orang").textContent = "";
+  logs.slice(-5).reverse().forEach(l => item("log", `${l.nama}: ${l.jenis} ${l.tgl} ${l.jam}`));
+  people.forEach(p => {
+    const b = document.createElement("button");
+    b.textContent = "Hapus"; b.style.width = "auto";
+    b.onclick = () => {
+      if (!confirm(`Hapus data wajah ${p.nama}?`)) return;
+      people = people.filter(x => x !== p); save("orang", people); render();
+    };
+    item("orang", p.nama, b);
+  });
+}
+
+$("unduh").onclick = () => {
+  const cell = v => `"${String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')}"`;
+  const rows = [["Nama","Tanggal","Jam","Jenis"], ...logs.map(l => [l.nama,l.tgl,l.jam,l.jenis])];
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.map(cell).join(",")).join("\n")], {type:"text/csv"}));
+  a.download = "absensi.csv"; a.click();
+};
+$("masuk").onclick = () => absen("masuk");
+$("pulang").onclick = () => absen("pulang");
+$("daftar").onclick = daftar;
+
+(async () => {
+  render();
+  try {
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL)
+    ]);
+    $("video").srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"}});
+    ["masuk","pulang","daftar"].forEach(i => $(i).disabled = false);
+    say("Siap. Pilih absen masuk atau pulang.");
+  } catch (e) {
+    say("Gagal memuat. Pastikan internet aktif, izin kamera diberikan, dan dibuka lewat link https.","warn");
+  }
+})();
+</script>
+</body>
+</html>
