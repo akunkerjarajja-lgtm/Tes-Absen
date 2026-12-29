@@ -50,13 +50,14 @@ const save = (k,v) => { try { localStorage.setItem(k, JSON.stringify(v)); return
 let people = load("orang"), logs = load("absen"), busy = false;
 const say = (t,c="") => { $("status").textContent = t; $("status").className = c; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const opts = () => new faceapi.TinyFaceDetectorOptions({inputSize:320, scoreThreshold:0.5});
+const opts = () => new faceapi.TinyFaceDetectorOptions({inputSize:224, scoreThreshold:0.5});
 const scan = () => faceapi.detectSingleFace($("video"), opts()).withFaceLandmarks().withFaceDescriptor();
 
-// Rasio bukaan mata, dipakai untuk mendeteksi kedipan
-const d = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
-const eye = p => (d(p[1],p[5]) + d(p[2],p[4])) / (2*d(p[0],p[3]));
-const openness = f => (eye(f.landmarks.getLeftEye()) + eye(f.landmarks.getRightEye())) / 2;
+// Posisi hidung di antara tepi wajah: sekitar 0,5 berarti menghadap depan
+function arah(f){
+  const p = f.landmarks.positions;
+  return (p[30].x - p[0].x) / (p[16].x - p[0].x);
+}
 
 function match(desc){
   let best = null, score = 0.5; // makin kecil makin ketat
@@ -71,24 +72,30 @@ async function absen(jenis){
   if (busy) return;
   if (!people.length) return say("Belum ada wajah terdaftar. Buka Menu HR.","warn");
   busy = true;
-  say("Tatap kamera, lalu kedipkan mata");
-  let who = null, hits = 0, max = 0, closed = false, blinked = false;
-  const end = Date.now() + 12000;
-  while (Date.now() < end) {
-    const f = await scan();
-    if (f) {
-      const p = match(f.descriptor);
-      if (p && p === who) hits++; else { who = p; hits = p ? 1 : 0; max = 0; closed = blinked = false; }
-      const o = openness(f); max = Math.max(max, o);
-      if (o < max*0.75) closed = true;
-      else if (closed && o > max*0.85) blinked = true;
-      if (who && hits >= 3 && blinked) break;
+  // Langkah: 0 kenali wajah, 1 menoleh, 2 kembali menghadap depan
+  let who = null, step = 0, hits = 0;
+  const end = Date.now() + 20000;
+  say("Tatap lurus ke kamera");
+  while (Date.now() < end && step < 3) {
+    if (step === 1) {
+      // tanpa hitung identitas, supaya jauh lebih cepat
+      const f = await faceapi.detectSingleFace($("video"), opts()).withFaceLandmarks();
+      if (f && Math.abs(arah(f) - 0.5) > 0.13) { step = 2; say("Bagus, hadap depan lagi"); }
+    } else {
+      const f = await scan();
+      if (f && Math.abs(arah(f) - 0.5) < 0.1) {
+        const p = match(f.descriptor);
+        if (step === 0) {
+          hits = p && p === who ? hits + 1 : p ? 1 : 0; who = p;
+          if (hits >= 2) { step = 1; say("Tolehkan kepala ke kiri atau kanan"); }
+        } else if (p === who) step = 3;
+      }
     }
     await sleep(30);
   }
   busy = false;
-  if (!who || hits < 3) return say("Wajah tidak dikenali. Coba lagi atau lapor HR.","warn");
-  if (!blinked) return say("Kedipan tidak terbaca. Coba lagi.","warn");
+  if (step === 0) return say("Wajah tidak dikenali. Coba lagi atau lapor HR.","warn");
+  if (step < 3) return say("Gerakan belum selesai. Coba lagi.","warn");
   const now = new Date(), tgl = now.toLocaleDateString("sv");
   if (logs.some(l => l.id===who.id && l.tgl===tgl && l.jenis===jenis))
     return say(`${who.nama} sudah absen ${jenis} hari ini`,"warn");
